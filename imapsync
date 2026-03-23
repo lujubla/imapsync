@@ -174,6 +174,15 @@ options:
  --dry               : Makes imapsync do nothing for real; it just prints what
                        would be done without --dry.
 
+ --destdir      str  : Export messages as .eml files to a local directory
+                       instead of uploading to a destination IMAP server.
+                       Each IMAP folder maps to a subdirectory. Files are
+                       named <UID>.eml and are skipped if already present,
+                       making exports resumable.
+                       When --destdir is used, --host2/--user2/--password2
+                       are not required.
+                       Example: --destdir /backup/my_mailbox
+
 =head2 OPTIONS/credentials
 
 
@@ -2051,9 +2060,14 @@ $sync->{imap1} = login_imap( $sync->{host1}, $sync->{port1}, $sync->{user1}, $sy
                    $sync->{ssl1}, $sync->{tls1},
                    $uid1, $split1, $sync->{ acc1 }, $sync ) ;
 
-$sync->{imap2} = login_imap( $sync->{host2}, $sync->{port2}, $sync->{user2}, $sync->{password2},
-                 $sync->{ssl2}, $sync->{tls2},
-                 $uid2, $split2, $sync->{ acc2 }, $sync ) ;
+if ( $sync->{destdir} ) {
+    $sync->{imap2} = ImapsyncNullDest->new() ;
+    myprint( "Host2: EML export mode, destination directory: $sync->{destdir}\n" ) ;
+} else {
+    $sync->{imap2} = login_imap( $sync->{host2}, $sync->{port2}, $sync->{user2}, $sync->{password2},
+                     $sync->{ssl2}, $sync->{tls2},
+                     $uid2, $split2, $sync->{ acc2 }, $sync ) ;
+}
 
 
 $sync->{ debug } and $sync->{imap1} and myprint( 'Host1 Buffer I/O: ', $sync->{imap1}->Buffer(), "\n" ) ;
@@ -2067,19 +2081,25 @@ if ( ! $sync->{imap1} || ! $sync->{imap2} )
 
 
 myprint( "Host1: state Authenticated\n" ) ;
-myprint( "Host2: state Authenticated\n" ) ;
+if ( ! $sync->{destdir} ) {
+    myprint( "Host2: state Authenticated\n" ) ;
+}
 
 myprint( 'Host1 capability once authenticated: ', join(q{ }, @{ $sync->{imap1}->capability() || [] }), "\n" ) ;
 
 #myprint( Data::Dumper->Dump( [ $sync->{imap1} ] )  ) ;
 #myprint( "imap4rev1: " . $sync->{imap1}->imap4rev1() . "\n" ) ;
 
-myprint( 'Host2 capability once authenticated: ', join(q{ }, @{ $sync->{imap2}->capability() || [] }), "\n" ) ;
+if ( ! $sync->{destdir} ) {
+    myprint( 'Host2 capability once authenticated: ', join(q{ }, @{ $sync->{imap2}->capability() || [] }), "\n" ) ;
+}
 
 imap_id_stuff( $sync ) ;
 
 #quota( $sync, $sync->{imap1}, 'h1' ) ; # quota on host1 is useless and pollute host2 output.
-quota( $sync, $sync->{imap2}, 'h2' )  ;
+if ( ! $sync->{destdir} ) {
+    quota( $sync, $sync->{imap2}, 'h2' )  ;
+}
 
 maxsize_setting( $sync ) ;
 
@@ -2356,7 +2376,9 @@ if ( $sync->{ checknoabletosearch } )
 {
         myprint( "Checking SEARCH ALL works on both accounts. To avoid that check, use --nochecknoabletosearch\n" ) ;
         my $check1 = checknoabletosearch( $sync, $sync->{ imap1 }, 'INBOX', 'Host1' ) ;
-        my $check2 = checknoabletosearch( $sync, $sync->{ imap2 }, 'INBOX', 'Host2' ) ;
+        my $check2 = $sync->{destdir}
+            ? undef
+            : checknoabletosearch( $sync, $sync->{ imap2 }, 'INBOX', 'Host2' ) ;
         if ( $check1 or $check2 )
         {
                 myprint( "At least one account can not SEARCH ALL. So acting like --noabletosearch\n" ) ;
@@ -11807,11 +11829,13 @@ sub copy_message
 
         $h1_date = undef if ( $h1_date eq q{} ) ;
 
-        my $new_id = append_message_on_host2( $mysync, \$string, $h1_fold, $h1_msg, $string_len, $h2_fold, $h1_size, $h1_flags, $h1_date, $cache_dir ) ;
+        my $new_id = $mysync->{destdir}
+            ? write_message_to_eml( $mysync, \$string, $h1_fold, $h1_msg, $string_len )
+            : append_message_on_host2( $mysync, \$string, $h1_fold, $h1_msg, $string_len, $h2_fold, $h1_size, $h1_flags, $h1_date, $cache_dir ) ;
 
 
 
-        if ( $new_id and $syncflagsaftercopy ) {
+        if ( $new_id and $syncflagsaftercopy and ! $mysync->{destdir} ) {
                 sync_flags_after_copy( $mysync, $h1_fold, $h1_msg, $h1_flags, $h2_fold, $new_id ) ;
         }
 
@@ -12787,6 +12811,55 @@ sub append_message_on_host2
         }
 
         return ;
+}
+
+
+sub folder_to_path
+{
+        my ( $destdir, $folder ) = @_ ;
+        ( my $safe = $folder ) =~ s{[/\\:*?"<>|\0]}{_}gx ;  # strip unsafe chars
+        $safe =~ s{\.\.+}{_}gx ;   # no path traversal
+        $safe =~ s{^\.*}{} ;        # no leading dots
+        $safe = 'INBOX' unless length $safe ;
+        return File::Spec->catdir( $destdir, $safe ) ;
+}
+
+
+sub write_message_to_eml
+{
+        my ( $mysync, $string_ref, $h1_fold, $h1_msg, $string_len ) = @_ ;
+
+        my $folder_dir = folder_to_path( $mysync->{destdir}, $h1_fold ) ;
+        -d $folder_dir or mkpath( $folder_dir ) or do {
+                errors_incr( $mysync, "- Cannot create directory $folder_dir: $OS_ERROR\n" ) ;
+                return ;
+        } ;
+
+        my $eml_file = File::Spec->catfile( $folder_dir, "$h1_msg.eml" ) ;
+
+        # Skip already-exported messages (enables resumable exports)
+        if ( -e $eml_file ) {
+                myprint( "- msg $h1_fold/$h1_msg already exported to $eml_file, skipping\n" ) ;
+                $mysync->{ h1_nb_msg_processed } += 1 ;
+                return $h1_msg ;
+        }
+
+        if ( ! open my $fh, '>', $eml_file ) {
+                errors_incr( $mysync, "- Cannot write $eml_file: $OS_ERROR\n" ) ;
+                return ;
+        }
+        binmode $fh ;
+        print $fh ${ $string_ref } ;
+        close $fh ;
+        chmod 0600, $eml_file ;
+
+        $mysync->{ total_bytes_transferred }     += $string_len ;
+        $mysync->{ nb_msg_transferred }          += 1 ;
+        $mysync->{ h1_nb_msg_processed }         += 1 ;
+        $mysync->{ biggest_message_transferred }  = max( $string_len, $mysync->{ biggest_message_transferred } ) ;
+
+        myprint( "+ msg $h1_fold/$h1_msg S[$string_len] exported to $eml_file\n" ) ;
+        return $h1_msg ;
 }
 
 
@@ -21084,6 +21157,7 @@ sub get_options_cgi
         'password1=s'      => \$mysync->{ password1 },
         'password2=s'      => \$mysync->{ password2 },
         'dry!'             => \$mysync->{ dry },
+        'destdir=s'        => \$mysync->{ destdir },
         'dry1!'            => \$mysync->{ dry1 },
         'version'          => \$mysync->{ version },
         'ssl1!'            => \$mysync->{ ssl1 },
@@ -21275,6 +21349,7 @@ sub get_options_cmd
         'foldersizes!'      => \$mysync->{ foldersizes },
         'foldersizesatend!' => \$mysync->{ foldersizesatend },
         'dry!'              => \$mysync->{dry},
+        'destdir=s'         => \$mysync->{ destdir },
         'dry1!'             => \$mysync->{dry1},
         'expunge1|expunge!' => \$mysync->{ expunge1 },
         'expunge2!'         => \$mysync->{ expunge2 },
@@ -21978,7 +22053,29 @@ sub tests_template
 sub template
 {
         my $mysync = shift @ARG ;
-        
+
         return ;
 }
+
+
+package ImapsyncNullDest;
+our $AUTOLOAD;
+sub new            { bless {}, shift }
+sub DESTROY        { }
+sub IsUnconnected  { 0 }    # "I am connected"
+sub IsAuthenticated{ 1 }
+sub select         { 1 }    # SELECT succeeds
+sub exists         { 1 }    # folder "exists" → create_folder returns early
+sub messages       { () }   # no messages on "host2"
+sub search         { () }
+sub folders        { () }   # empty folder list → @h2_folders_all = ()
+sub subscribed     { () }
+sub capability     { [] }
+sub has_capability { 0 }    # no QUOTA, no NAMESPACE, no STARTTLS
+sub History        { () }
+sub Results        { ("* 0 EXISTS\r\n") }   # needed by count_from_select
+sub Buffer         { 0 }
+sub Debug          { }
+sub LastError      { q{} }
+sub AUTOLOAD       { 1 }    # everything else returns 1
 
