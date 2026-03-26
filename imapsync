@@ -12844,7 +12844,8 @@ sub write_message_to_eml
                 return $h1_msg ;
         }
 
-        if ( ! open my $fh, '>', $eml_file ) {
+        my $fh ;
+        if ( ! open $fh, '>', $eml_file ) {
                 errors_incr( $mysync, "- Cannot write $eml_file: $OS_ERROR\n" ) ;
                 return ;
         }
