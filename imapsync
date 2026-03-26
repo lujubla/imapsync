@@ -1799,9 +1799,9 @@ $sync->{id} = defined  $sync->{id}  ? $sync->{id} : 1 ;
 
 if ( $sync->{justconnect}
         or not $sync->{user1}
-        or not $sync->{user2}
+        or ( not $sync->{user2} and not $sync->{destdir} )
         or not $sync->{host1}
-        or not $sync->{host2}
+        or ( not $sync->{host2} and not $sync->{destdir} )
         )
 {
         my $justconnect = justconnect( $sync ) ;
